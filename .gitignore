@@ -1,0 +1,35 @@
+# 环境密钥与本地凭据（严禁提交）
+.env
+.env.*
+!.env.example
+
+# Python 虚拟环境与缓存
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# 本地 DuckDB 数仓文件、WAL 与令牌缓存（严禁提交）
+data/*.duckdb
+data/*.duckdb.*
+data/*.db
+data/.token_cache.json
+data/exports/
+
+# 本地业务成本与广告账单 CSV（严禁提交真实业务数据，保留示例模板）
+imports/*.csv
+imports/*.xlsx
+!imports/templates/
+!imports/templates/*.csv
+
+# 编辑器与系统临时文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

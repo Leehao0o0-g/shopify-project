@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "shopify-local-warehouse"
+version = "0.1.0"
+description = "轻量、生产级、100% 本地免费运行的 Shopify 本地数据仓库与 SQL 分析管道（DuckDB + GraphQL 2026-10）"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.1.0",
+    "httpx>=0.27.0",
+    "pydantic-settings>=2.6.0",
+    "rich>=13.9.0",
+    "typer>=0.12.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+shopify-warehouse = "shopify_warehouse.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shopify_warehouse"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra -q"
