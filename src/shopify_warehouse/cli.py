@@ -26,6 +26,7 @@ REPORT_VIEWS: dict[str, tuple[str, str]] = {
     "pnl": ("v_daily_pnl", "每日损益与真实净利润（v_daily_pnl）"),
     "sku": ("v_sku_performance", "SKU 销量、毛利与库存表现（v_sku_performance）"),
     "channel": ("v_channel_cohort", "渠道归因与新老客复购（v_channel_cohort）"),
+    "weekly": ("v_weekly_cohort", "周度复购留存（v_weekly_cohort）"),
 }
 
 
@@ -62,6 +63,29 @@ def _print_missing_cost_warning(missing_skus: list[str]) -> None:
     console.print(
         f"[bold yellow]提示：[/bold yellow]检测到 {len(missing_skus)} 个 SKU 尚未在 "
         f"`imports/sku_costs.csv` 中录入成本，当前 COGS/运费按 0 计算：{preview}{suffix}"
+    )
+
+
+def _warn_if_foreign_currency_uses_identity_rate(loader: WarehouseLoader) -> None:
+    """原币不是 USD 且汇率仍为默认 1.0 时提示，不中断命令。"""
+    if loader.settings.shop_currency_to_usd_rate != 1.0:
+        return
+    rows = loader.conn.execute(
+        """
+        SELECT DISTINCT UPPER(TRIM(currency_code)) AS currency_code
+        FROM raw_orders
+        WHERE currency_code IS NOT NULL
+          AND TRIM(currency_code) <> ''
+        """
+    ).fetchall()
+    foreign = sorted({str(row[0]) for row in rows if row[0] and str(row[0]) != "USD"})
+    if not foreign:
+        return
+    console.print(
+        "[bold yellow]汇率防呆：[/bold yellow]检测到订单原币为 "
+        f"{', '.join(foreign)}，但 SHOP_CURRENCY_TO_USD_RATE 仍是默认 1.0。"
+        "营收会按 1:1 当成美元，再与美元成本、广告费和固定手续费相减。"
+        "请把店铺币兑美元汇率改成大于 0 的实际值后重新执行。"
     )
 
 
@@ -175,6 +199,8 @@ def sync(
             )
             _print_missing_cost_warning(csv_summary.missing_cost_skus)
 
+        _warn_if_foreign_currency_uses_identity_rate(loader)
+
 
 @app.command("import-csv")
 def import_csv(
@@ -186,6 +212,7 @@ def import_csv(
     settings = Settings()
     with WarehouseLoader(settings) as loader:
         summary = loader.import_csv_files(imports_dir)
+        _warn_if_foreign_currency_uses_identity_rate(loader)
 
     rows = [
         (
@@ -207,7 +234,7 @@ def import_csv(
 def report(
     view: str = typer.Argument(
         "all",
-        help="要输出的报表视图：all | pnl | sku | channel。",
+        help="要输出的报表视图：all | pnl | sku | channel | weekly。",
     ),
     limit: int = typer.Option(30, "--limit", min=1, help="每张报表最多展示行数。"),
     export: Path | None = typer.Option(
@@ -219,11 +246,11 @@ def report(
     """查询内置分析视图，在终端渲染经营报表并可选导出 CSV。"""
     key = view.strip().lower()
     if key == "all":
-        targets = ["pnl", "sku", "channel"]
+        targets = ["pnl", "sku", "channel", "weekly"]
     elif key in REPORT_VIEWS:
         targets = [key]
     else:
-        console.print(f"[bold red]未知报表类型：[/bold red]{view}（支持 all / pnl / sku / channel）")
+        console.print(f"[bold red]未知报表类型：[/bold red]{view}（支持 all / pnl / sku / channel / weekly）")
         raise typer.Exit(code=1)
 
     settings = Settings()
@@ -242,6 +269,7 @@ def report(
                 console.print(f"[green]已导出 CSV：[/green]{out_file}")
 
         _print_missing_cost_warning(loader.get_missing_cost_skus())
+        _warn_if_foreign_currency_uses_identity_rate(loader)
 
 
 @app.command()

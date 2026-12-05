@@ -1,8 +1,12 @@
-"""测试 DuckDB 幂等 Upsert 去重、外部 CSV 融合与三大内置 SQL 视图计算准确性。"""
+"""测试 DuckDB 幂等 Upsert 去重、外部 CSV 融合与内置 SQL 视图计算准确性。"""
 
 from __future__ import annotations
 
 from pathlib import Path
+
+import duckdb
+import pytest
+from pydantic import ValidationError
 
 from shopify_warehouse.config import Settings
 from shopify_warehouse.extractor import (
@@ -355,6 +359,7 @@ def test_daily_pnl_sku_and_channel_cohort_accuracy_with_csv(tmp_path: Path) -> N
         skus = {dict(zip(s_cols, r, strict=True))["sku"]: dict(zip(s_cols, r, strict=True)) for r in s_rows}
         assert skus["SKU-A"]["units_sold"] == 2
         assert skus["SKU-A"]["gross_profit_usd"] == 50.00  # 100 - 2*20 - 2*5
+        assert skus["SKU-A"]["current_price_usd"] == 50.00
         assert skus["SKU-A"]["cost_status"] == "OK"
         assert skus["SKU-B"]["refund_rate_pct"] == 20.00  # 10 / 50 * 100
         assert skus["SKU-B"]["gross_profit_usd"] == 21.00  # (50 - 10) - 15 - 4
@@ -374,3 +379,294 @@ def test_daily_pnl_sku_and_channel_cohort_accuracy_with_csv(tmp_path: Path) -> N
         assert cohort["repeat_customer_order_pct"] == 50.00
         assert cohort["repeat_customer_ratio_pct"] == 100.00
         assert cohort["net_revenue_usd"] == 140.00
+
+
+def test_shop_currency_rate_rejects_zero_and_negative() -> None:
+    """汇率必须严格大于 0，且拒绝 inf / NaN，避免配成 0 把营收乘没。"""
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, shop_currency_to_usd_rate=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, shop_currency_to_usd_rate=-0.01)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, shop_currency_to_usd_rate=float("inf"))
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, shop_currency_to_usd_rate=float("nan"))
+
+
+def test_legacy_csv_without_fulfillment_column_defaults_to_zero(tmp_path: Path) -> None:
+    """旧版 sku_costs.csv 没有 fulfillment_cost_per_unit 时按 0 导入，不报错。"""
+    imports_dir = tmp_path / "imports"
+    imports_dir.mkdir()
+    (imports_dir / "sku_costs.csv").write_text(
+        "sku,unit_cost_usd,shipping_cost_usd,notes\nSKU-A,20.00,5.00,legacy\n",
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        warehouse_db_path=tmp_path / "warehouse.duckdb",
+        imports_dir=imports_dir,
+    )
+    with WarehouseLoader(settings) as loader:
+        summary = loader.import_csv_files()
+        assert summary.sku_costs_rows == 1
+        row = loader.conn.execute(
+            "SELECT fulfillment_cost_per_unit FROM ext_sku_costs WHERE sku = 'SKU-A'"
+        ).fetchone()
+        assert row is not None
+        assert row[0] == 0.0
+
+
+def test_fulfillment_cost_uses_unit_cost_net_quantity(tmp_path: Path) -> None:
+    """尾程按采购成本的净件数计：扣退货件数，不含取消单；头程仍按下单件数。"""
+    imports_dir = tmp_path / "imports"
+    imports_dir.mkdir()
+    (imports_dir / "sku_costs.csv").write_text(
+        "sku,unit_cost_usd,shipping_cost_usd,fulfillment_cost_per_unit,notes\n"
+        "SKU-A,10.00,1.00,3.00,a\n"
+        "SKU-B,8.00,2.00,4.00,b\n",
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        warehouse_db_path=tmp_path / "warehouse.duckdb",
+        imports_dir=imports_dir,
+        payment_fee_rate=0.0,
+        payment_fixed_fee_usd=0.0,
+        shop_currency_to_usd_rate=1.0,
+    )
+    batch = _sample_orders_batch()
+    batch.orders = [
+        {
+            **batch.orders[0],
+            "order_id": "gid://shopify/Order/1",
+            "gross_sales_usd": 40.00,
+            "subtotal_usd": 40.00,
+            "total_refunded_usd": 10.00,
+            "financial_status": "PARTIALLY_REFUNDED",
+            "cancelled_at": None,
+        },
+        {
+            **batch.orders[1],
+            "order_id": "gid://shopify/Order/2",
+            "customer_id": "gid://shopify/Customer/C2",
+            "gross_sales_usd": 20.00,
+            "subtotal_usd": 20.00,
+            "total_refunded_usd": 0.0,
+            "financial_status": "PAID",
+            "cancelled_at": None,
+        },
+        {
+            **batch.orders[0],
+            "order_id": "gid://shopify/Order/3",
+            "order_name": "#1003",
+            "customer_id": "gid://shopify/Customer/C3",
+            "gross_sales_usd": 100.00,
+            "subtotal_usd": 100.00,
+            "total_refunded_usd": 0.0,
+            "financial_status": "PAID",
+            "cancelled_at": "2026-11-01T12:00:00",
+        },
+    ]
+    batch.line_items = [
+        {**batch.line_items[0], "order_id": "gid://shopify/Order/1", "quantity": 2, "discounted_total_usd": 40.0},
+        {**batch.line_items[1], "order_id": "gid://shopify/Order/2", "quantity": 1, "discounted_total_usd": 20.0},
+        {
+            **batch.line_items[0],
+            "line_item_id": "gid://shopify/LineItem/301",
+            "order_id": "gid://shopify/Order/3",
+            "quantity": 5,
+            "discounted_total_usd": 100.0,
+        },
+    ]
+    batch.refunds = [
+        {
+            **batch.refunds[0],
+            "order_id": "gid://shopify/Order/1",
+            "total_refunded_usd": 10.0,
+        }
+    ]
+    batch.refund_line_items = [
+        {
+            **batch.refund_line_items[0],
+            "order_id": "gid://shopify/Order/1",
+            "line_item_id": "gid://shopify/LineItem/101",
+            "sku": "SKU-A",
+            "quantity": 1,
+            "subtotal_usd": 10.0,
+        }
+    ]
+
+    with WarehouseLoader(settings) as loader:
+        loader.upsert_orders_batch(batch)
+        loader.import_csv_files()
+
+        cols, rows = loader.query("SELECT * FROM v_daily_pnl")
+        pnl = dict(zip(cols, rows[0], strict=True))
+        # 取消单 #1003 不入账。净件数 A=2-1=1，B=1。
+        # cogs=1*10+1*8=18；头程=2*1+1*2=4；尾程=1*3+1*4=7
+        # net=60-10=50；profit=50-18-4-7=21
+        assert pnl["gross_revenue_usd"] == 60.00
+        assert pnl["cogs_usd"] == 18.00
+        assert pnl["shipping_cost_usd"] == 4.00
+        assert pnl["fulfillment_cost_usd"] == 7.00
+        assert pnl["net_profit_usd"] == 21.00
+
+        s_cols, s_rows = loader.query("SELECT * FROM v_sku_performance")
+        skus = {dict(zip(s_cols, r, strict=True))["sku"]: dict(zip(s_cols, r, strict=True)) for r in s_rows}
+        assert skus["SKU-A"]["units_sold"] == 2
+        assert skus["SKU-A"]["units_refunded"] == 1
+        assert skus["SKU-A"]["fulfillment_cost_per_unit"] == 3.00
+        assert skus["SKU-A"]["fulfillment_cost_usd"] == 3.00
+        assert skus["SKU-A"]["gross_profit_usd"] == 15.00  # 30 - 10 - 2 - 3
+        assert skus["SKU-B"]["fulfillment_cost_usd"] == 4.00
+        assert skus["SKU-B"]["shipping_cost_usd"] == 2.00
+        assert "SKU-A" in skus and skus["SKU-A"]["units_sold"] != 7
+
+
+def test_fx_converts_shop_money_but_not_usd_costs(tmp_path: Path) -> None:
+    """汇率只折算店铺原币营收/退款；USD 成本、广告与固定手续费保持原值。"""
+    imports_dir = tmp_path / "imports"
+    imports_dir.mkdir()
+    (imports_dir / "sku_costs.csv").write_text(
+        "sku,unit_cost_usd,shipping_cost_usd,notes\n"
+        "SKU-A,20.00,5.00,Espeon\n"
+        "SKU-B,15.00,4.00,Greninja\n",
+        encoding="utf-8",
+    )
+    (imports_dir / "ad_spend.csv").write_text(
+        "date,channel,campaign,spend_usd\n"
+        "2026-11-01,tiktok,launch_us,15.00\n"
+        "2026-11-01,meta,retarget,5.00\n",
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        warehouse_db_path=tmp_path / "warehouse.duckdb",
+        imports_dir=imports_dir,
+        payment_fee_rate=0.029,
+        payment_fixed_fee_usd=0.30,
+        shop_currency_to_usd_rate=2.0,
+    )
+    with WarehouseLoader(settings) as loader:
+        loader.upsert_orders_batch(_sample_orders_batch())
+        loader.upsert_products_batch(_sample_products_batch())
+        loader.import_csv_files()
+
+        cols, rows = loader.query("SELECT * FROM v_daily_pnl WHERE order_date = DATE '2026-11-01'")
+        pnl = dict(zip(cols, rows[0], strict=True))
+        # 店铺原币 150/10 × 2 = 300/20；成本与广告不乘。固定费仍是 2×0.30。
+        # fee = 300*0.029 + 0.60 = 9.30
+        # profit = 280 - 55 - 14 - 0 - 9.30 - 20 = 181.70
+        assert pnl["gross_revenue_usd"] == 300.00
+        assert pnl["refund_amount_usd"] == 20.00
+        assert pnl["net_revenue_usd"] == 280.00
+        assert pnl["cogs_usd"] == 55.00
+        assert pnl["shipping_cost_usd"] == 14.00
+        assert pnl["fulfillment_cost_usd"] == 0.00
+        assert pnl["ad_spend_usd"] == 20.00
+        assert pnl["estimated_payment_fee_usd"] == 9.30
+        assert pnl["net_profit_usd"] == 181.70
+
+        s_cols, s_rows = loader.query("SELECT * FROM v_sku_performance")
+        skus = {dict(zip(s_cols, r, strict=True))["sku"]: dict(zip(s_cols, r, strict=True)) for r in s_rows}
+        assert skus["SKU-A"]["gross_sales_usd"] == 200.00
+        assert skus["SKU-A"]["unit_cost_usd"] == 20.00
+        assert skus["SKU-A"]["current_price_usd"] == 100.00
+        assert skus["SKU-B"]["refund_amount_usd"] == 20.00
+        assert skus["SKU-B"]["refund_rate_pct"] == 20.00
+
+
+def test_weekly_cohort_retention_and_same_week_repeat(tmp_path: Path) -> None:
+    """周 cohort：同周复购记在 week 0，隔周回购买 week 1；取消单不进 cohort。"""
+    settings = Settings(
+        _env_file=None,
+        warehouse_db_path=tmp_path / "warehouse.duckdb",
+        imports_dir=tmp_path / "imports",
+        shop_currency_to_usd_rate=1.0,
+    )
+    batch = _sample_orders_batch()
+    later = {
+        **batch.orders[0],
+        "order_id": "gid://shopify/Order/9",
+        "order_name": "#1009",
+        "customer_id": "gid://shopify/Customer/C1",
+        "created_at": "2026-11-08T09:00:00",
+        "updated_at": "2026-11-08T09:00:00",
+        "cancelled_at": None,
+        "financial_status": "PAID",
+        "gross_sales_usd": 30.00,
+        "subtotal_usd": 30.00,
+        "total_refunded_usd": 0.0,
+    }
+    cancelled = {
+        **batch.orders[0],
+        "order_id": "gid://shopify/Order/8",
+        "order_name": "#1008",
+        "customer_id": "gid://shopify/Customer/C9",
+        "created_at": "2026-11-20T09:00:00",
+        "updated_at": "2026-11-20T09:00:00",
+        "cancelled_at": "2026-11-20T10:00:00",
+        "financial_status": "PAID",
+        "gross_sales_usd": 999.00,
+        "total_refunded_usd": 0.0,
+    }
+    batch.orders.extend([later, cancelled])
+
+    with WarehouseLoader(settings) as loader:
+        loader.upsert_orders_batch(batch)
+        cols, rows = loader.query("SELECT * FROM v_weekly_cohort ORDER BY week_index")
+        weeks = [dict(zip(cols, row, strict=True)) for row in rows]
+        assert [w["week_index"] for w in weeks] == [0, 1]
+        assert all(w["cohort_customers"] == 1 for w in weeks)
+        week0, week1 = weeks
+        assert week0["active_customers"] == 1
+        assert week0["order_count"] == 2
+        assert week0["repeat_orders"] == 1
+        assert week0["retention_pct"] == 100.00
+        assert week0["net_revenue_usd"] == 140.00
+        assert week1["order_count"] == 1
+        assert week1["repeat_orders"] == 1
+        assert week1["net_revenue_usd"] == 30.00
+        assert week1["retention_pct"] == 100.00
+
+
+def test_legacy_duckdb_schema_gains_rate_and_fulfillment_columns(tmp_path: Path) -> None:
+    """已有旧库缺列时，打开数仓会补上汇率与尾程列，视图仍可创建。"""
+    db_path = tmp_path / "warehouse.duckdb"
+    conn = duckdb.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE warehouse_settings (
+            id INTEGER PRIMARY KEY,
+            payment_fee_rate DOUBLE NOT NULL,
+            payment_fixed_fee_usd DOUBLE NOT NULL,
+            updated_at TIMESTAMP NOT NULL
+        );
+        CREATE TABLE ext_sku_costs (
+            sku VARCHAR PRIMARY KEY,
+            unit_cost_usd DOUBLE NOT NULL,
+            shipping_cost_usd DOUBLE NOT NULL,
+            notes VARCHAR,
+            imported_at TIMESTAMP NOT NULL
+        );
+        """
+    )
+    conn.close()
+
+    settings = Settings(
+        _env_file=None,
+        warehouse_db_path=db_path,
+        imports_dir=tmp_path / "imports",
+        shop_currency_to_usd_rate=1.5,
+    )
+    with WarehouseLoader(settings) as loader:
+        rate = loader.conn.execute(
+            "SELECT shop_currency_to_usd_rate FROM warehouse_settings WHERE id = 1"
+        ).fetchone()
+        assert rate is not None
+        assert rate[0] == 1.5
+        columns = [row[1] for row in loader.conn.execute("PRAGMA table_info('ext_sku_costs')").fetchall()]
+        assert "fulfillment_cost_per_unit" in columns
+        loader.query("SELECT * FROM v_daily_pnl")
+        loader.query("SELECT * FROM v_weekly_cohort")
+

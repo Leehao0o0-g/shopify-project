@@ -49,3 +49,30 @@ def test_cli_import_report_export_and_custom_sql(tmp_path: Path, monkeypatch) ->
     res_sql = runner.invoke(app, ["sql", "SELECT COUNT(*) AS cnt FROM raw_orders"])
     assert res_sql.exit_code == 0, res_sql.output
     assert "2" in res_sql.output
+    assert "汇率防呆" not in res_report.output
+
+
+def test_report_warns_when_foreign_currency_keeps_default_rate(tmp_path: Path, monkeypatch) -> None:
+    """订单原币非 USD 且汇率仍为 1.0 时提示，但不阻断报表。"""
+    db_path = tmp_path / "warehouse.duckdb"
+    imports_dir = tmp_path / "imports"
+    imports_dir.mkdir()
+    monkeypatch.setenv("WAREHOUSE_DB_PATH", str(db_path))
+    monkeypatch.setenv("IMPORTS_DIR", str(imports_dir))
+    monkeypatch.delenv("SHOP_CURRENCY_TO_USD_RATE", raising=False)
+
+    batch = _sample_orders_batch()
+    for order in batch.orders:
+        order["currency_code"] = "JPY"
+    with WarehouseLoader(Settings(_env_file=None)) as loader:
+        loader.upsert_orders_batch(batch)
+
+    warned = runner.invoke(app, ["report", "pnl", "--limit", "5"])
+    assert warned.exit_code == 0, warned.output
+    assert "汇率防呆" in warned.output
+    assert "JPY" in warned.output
+
+    monkeypatch.setenv("SHOP_CURRENCY_TO_USD_RATE", "0.0067")
+    quiet = runner.invoke(app, ["report", "pnl", "--limit", "5"])
+    assert quiet.exit_code == 0, quiet.output
+    assert "汇率防呆" not in quiet.output
