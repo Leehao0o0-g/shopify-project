@@ -16,14 +16,14 @@
 
 ```powershell
 # 1. 进入项目目录并创建本地 .venv 安装全部依赖
-cd C:\Users\meigong\Desktop\项目\shopify-local-warehouse
+cd <你的项目目录>\shopify-local-warehouse
 uv sync
 
 # 2. 复制环境变量模板并填写真实店铺凭证
 Copy-Item .env.example .env
 ```
 
-> 若未将 `uv` 加入系统 `PATH`，可直接使用 `C:\Users\meigong\.local\bin\uv.exe sync`，或通过 `.venv\Scripts\python.exe -m shopify_warehouse ...` 运行。
+> 若未将 `uv` 加入系统 `PATH`，可直接使用 `%USERPROFILE%\.local\bin\uv.exe sync`（PowerShell 中为 `$env:USERPROFILE\.local\bin\uv.exe sync`），或通过 `.venv\Scripts\python.exe -m shopify_warehouse ...` 运行。
 
 ### 常用命令一览
 
@@ -93,7 +93,7 @@ uv run python -m shopify_warehouse sql "SELECT * FROM v_daily_pnl LIMIT 14"
 1. 下载并打开免费社区版 **DBeaver Community**。
 2. 点击左上角 **新建连接（New Database Connection）** → 搜索并选择 **DuckDB**（首次使用点击“下载驱动”即可自动拉取官方 JDBC 驱动）。
 3. 在 **Path** 一栏选择本项目的绝对路径：
-   `C:\Users\meigong\Desktop\项目\shopify-local-warehouse\data\warehouse.duckdb`
+   `<你的项目目录>\shopify-local-warehouse\data\warehouse.duckdb`（即项目内相对路径 `data/warehouse.duckdb`）
 4. **重要提示（文件锁）**：DuckDB 写操作会短暂占用文件锁。如果你希望在运行 `sync` 的同时用 DBeaver 浏览，建议在 DBeaver 连接属性（Driver properties）里将 `access_mode` 设为 `READ_ONLY`；或在执行 `sync` 前先断开 DBeaver 读写连接。
 5. 连接成功后，在左侧展开 `main` → `Views` 即可直接查看或导出 `v_daily_pnl`、`v_sku_performance`、`v_channel_cohort`。
 
