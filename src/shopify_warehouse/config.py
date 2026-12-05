@@ -46,7 +46,16 @@ class Settings(BaseSettings):
     # 财务估算参数（用于 v_daily_pnl）
     payment_fee_rate: float = Field(default=0.029, ge=0.0, le=1.0, description="支付通道比例费率")
     payment_fixed_fee_usd: float = Field(
-        default=0.30, ge=0.0, description="支付通道单笔固定费（USD）"
+        default=0.30, ge=0.0, description="支付通道单笔固定费（USD，不随汇率折算）"
+    )
+    shop_currency_to_usd_rate: float = Field(
+        default=1.0,
+        gt=0.0,
+        description=(
+            "店铺记账币（Shopify shopMoney）兑美元汇率，必须大于 0。"
+            "订单/退款/行项目原币 × 该汇率 = USD；成本 CSV、广告花费与固定手续费本身已是 USD，不再乘汇率。"
+            "美元店保持 1.0。"
+        ),
     )
 
     # GraphQL 限流与重试参数

@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS warehouse_settings (
     id INTEGER PRIMARY KEY,
     payment_fee_rate DOUBLE NOT NULL,
     payment_fixed_fee_usd DOUBLE NOT NULL,
+    shop_currency_to_usd_rate DOUBLE NOT NULL DEFAULT 1.0,
     updated_at TIMESTAMP NOT NULL
 );
 
@@ -141,6 +142,7 @@ CREATE TABLE IF NOT EXISTS ext_sku_costs (
     sku VARCHAR PRIMARY KEY,
     unit_cost_usd DOUBLE NOT NULL,
     shipping_cost_usd DOUBLE NOT NULL,
+    fulfillment_cost_per_unit DOUBLE NOT NULL DEFAULT 0.0,
     notes VARCHAR,
     imported_at TIMESTAMP NOT NULL
 );
@@ -204,19 +206,37 @@ class WarehouseLoader:
     def initialize(self) -> None:
         """初始化物理表、写入财务核算参数并刷新分析视图。"""
         self.conn.execute(SCHEMA_DDL)
+        self._ensure_column(
+            "warehouse_settings",
+            "shop_currency_to_usd_rate",
+            "shop_currency_to_usd_rate DOUBLE DEFAULT 1.0",
+        )
+        self._ensure_column(
+            "ext_sku_costs",
+            "fulfillment_cost_per_unit",
+            "fulfillment_cost_per_unit DOUBLE DEFAULT 0.0",
+        )
         self.conn.execute(
             """
             INSERT OR REPLACE INTO warehouse_settings
-                (id, payment_fee_rate, payment_fixed_fee_usd, updated_at)
-            VALUES (1, ?, ?, ?)
+                (id, payment_fee_rate, payment_fixed_fee_usd, shop_currency_to_usd_rate, updated_at)
+            VALUES (1, ?, ?, ?, ?)
             """,
             [
                 self.settings.payment_fee_rate,
                 self.settings.payment_fixed_fee_usd,
+                self.settings.shop_currency_to_usd_rate,
                 _utc_now_naive(),
             ],
         )
         create_analytics_views(self.conn)
+
+    def _ensure_column(self, table: str, column: str, column_ddl: str) -> None:
+        """为已有本地库补列。新库的 CREATE TABLE 已包含该列时为空操作。"""
+        rows = self.conn.execute(f"PRAGMA table_info('{table}')").fetchall()
+        existing = {str(row[1]) for row in rows}
+        if column not in existing:
+            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column_ddl}")
 
     def get_watermark(self, resource: str) -> str | None:
         """读取指定资源的上一次增量同步水位线（ISO 字符串）。"""
@@ -520,6 +540,7 @@ class WarehouseLoader:
                                 sku,
                                 _parse_float(row.get("unit_cost_usd"), 0.0),
                                 _parse_float(row.get("shipping_cost_usd"), 0.0),
+                                _parse_float(row.get("fulfillment_cost_per_unit"), 0.0),
                                 row.get("notes", ""),
                                 now,
                             )
@@ -528,8 +549,8 @@ class WarehouseLoader:
                     self.conn.executemany(
                         """
                         INSERT OR REPLACE INTO ext_sku_costs
-                            (sku, unit_cost_usd, shipping_cost_usd, notes, imported_at)
-                        VALUES (?, ?, ?, ?, ?)
+                            (sku, unit_cost_usd, shipping_cost_usd, fulfillment_cost_per_unit, notes, imported_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         """,
                         rows_to_insert,
                     )

@@ -6,12 +6,17 @@ import duckdb
 
 VIEW_DAILY_PNL_SQL = """
 CREATE OR REPLACE VIEW v_daily_pnl AS
-WITH valid_orders AS (
+WITH fx AS (
+    SELECT COALESCE(MAX(shop_currency_to_usd_rate), 1.0) AS fx_rate
+    FROM warehouse_settings
+),
+valid_orders AS (
     SELECT
         order_id,
         CAST(created_at AS DATE) AS order_date,
-        COALESCE(gross_sales_usd, 0.0) AS gross_sales_usd,
-        COALESCE(total_refunded_usd, 0.0) AS total_refunded_usd
+        -- raw_*_usd 存的是 Shopify shopMoney（店铺原币）；此处折成美元。成本与广告不在此乘汇率。
+        COALESCE(gross_sales_usd, 0.0) * (SELECT fx_rate FROM fx) AS gross_sales_usd,
+        COALESCE(total_refunded_usd, 0.0) * (SELECT fx_rate FROM fx) AS total_refunded_usd
     FROM raw_orders
     WHERE cancelled_at IS NULL
       AND UPPER(COALESCE(financial_status, '')) <> 'VOIDED'
@@ -35,6 +40,11 @@ order_item_costs AS (
             COALESCE(li.quantity, 0)
             * COALESCE(c.shipping_cost_usd, 0.0)
         ) AS shipping_cost_usd,
+        -- 尾程口径与采购成本一致：有效订单上的净件数（下单件数 − 退货件数，小于 0 按 0），不乘汇率。
+        SUM(
+            GREATEST(COALESCE(li.quantity, 0) - COALESCE(riq.refunded_qty, 0), 0)
+            * COALESCE(c.fulfillment_cost_per_unit, 0.0)
+        ) AS fulfillment_cost_usd,
         COUNT(
             DISTINCT CASE
                 WHEN li.sku IS NOT NULL AND TRIM(li.sku) <> '' AND c.sku IS NULL THEN li.sku
@@ -78,6 +88,7 @@ merged AS (
         COALESCE(d.net_revenue_usd, 0.0) AS net_revenue_usd,
         COALESCE(ic.cogs_usd, 0.0) AS cogs_usd,
         COALESCE(ic.shipping_cost_usd, 0.0) AS shipping_cost_usd,
+        COALESCE(ic.fulfillment_cost_usd, 0.0) AS fulfillment_cost_usd,
         COALESCE(ic.missing_cost_sku_count, 0) AS missing_cost_sku_count,
         COALESCE(a.ad_spend_usd, 0.0) AS ad_spend_usd
     FROM daily_orders d
@@ -93,12 +104,14 @@ SELECT
     ROUND(m.gross_revenue_usd / NULLIF(m.order_count, 0), 2) AS aov_usd,
     ROUND(m.cogs_usd, 2) AS cogs_usd,
     ROUND(m.shipping_cost_usd, 2) AS shipping_cost_usd,
+    ROUND(m.fulfillment_cost_usd, 2) AS fulfillment_cost_usd,
     ROUND(m.gross_revenue_usd * f.fee_rate + m.order_count * f.fixed_fee, 2) AS estimated_payment_fee_usd,
     ROUND(m.ad_spend_usd, 2) AS ad_spend_usd,
     ROUND(
         m.net_revenue_usd
         - m.cogs_usd
         - m.shipping_cost_usd
+        - m.fulfillment_cost_usd
         - (m.gross_revenue_usd * f.fee_rate + m.order_count * f.fixed_fee)
         - m.ad_spend_usd,
         2
@@ -108,6 +121,7 @@ SELECT
             m.net_revenue_usd
             - m.cogs_usd
             - m.shipping_cost_usd
+            - m.fulfillment_cost_usd
             - (m.gross_revenue_usd * f.fee_rate + m.order_count * f.fixed_fee)
             - m.ad_spend_usd
         ) * 100.0 / NULLIF(m.net_revenue_usd, 0),
@@ -121,7 +135,11 @@ ORDER BY m.order_date DESC;
 
 VIEW_SKU_PERFORMANCE_SQL = """
 CREATE OR REPLACE VIEW v_sku_performance AS
-WITH valid_orders AS (
+WITH fx AS (
+    SELECT COALESCE(MAX(shop_currency_to_usd_rate), 1.0) AS fx_rate
+    FROM warehouse_settings
+),
+valid_orders AS (
     SELECT order_id
     FROM raw_orders
     WHERE cancelled_at IS NULL
@@ -132,7 +150,10 @@ sales_by_sku AS (
         COALESCE(NULLIF(TRIM(li.sku), ''), '(NO-SKU)') AS sku,
         MAX(li.title) AS sold_title,
         SUM(COALESCE(li.quantity, 0)) AS units_sold,
-        SUM(COALESCE(li.discounted_total_usd, li.original_total_usd, 0.0)) AS gross_sales_usd
+        SUM(
+            COALESCE(li.discounted_total_usd, li.original_total_usd, 0.0)
+            * (SELECT fx_rate FROM fx)
+        ) AS gross_sales_usd
     FROM raw_order_line_items li
     INNER JOIN valid_orders o ON li.order_id = o.order_id
     GROUP BY 1
@@ -141,7 +162,7 @@ refunds_by_sku AS (
     SELECT
         COALESCE(NULLIF(TRIM(COALESCE(rli.sku, li.sku)), ''), '(NO-SKU)') AS sku,
         SUM(COALESCE(rli.quantity, 0)) AS units_refunded,
-        SUM(COALESCE(rli.subtotal_usd, 0.0)) AS refund_amount_usd
+        SUM(COALESCE(rli.subtotal_usd, 0.0) * (SELECT fx_rate FROM fx)) AS refund_amount_usd
     FROM raw_refund_line_items rli
     INNER JOIN valid_orders o ON rli.order_id = o.order_id
     LEFT JOIN raw_order_line_items li ON rli.line_item_id = li.line_item_id
@@ -152,7 +173,7 @@ catalog_by_sku AS (
         COALESCE(NULLIF(TRIM(v.sku), ''), '(NO-SKU)') AS sku,
         MAX(p.title) AS catalog_title,
         SUM(COALESCE(v.inventory_quantity, 0)) AS current_inventory,
-        MAX(v.price_usd) AS current_price_usd
+        MAX(v.price_usd) * (SELECT fx_rate FROM fx) AS current_price_usd
     FROM raw_variants v
     LEFT JOIN raw_products p ON v.product_id = p.product_id
     GROUP BY 1
@@ -176,10 +197,17 @@ SELECT
     ) AS refund_rate_pct,
     ROUND(COALESCE(c.unit_cost_usd, 0.0), 2) AS unit_cost_usd,
     ROUND(COALESCE(c.shipping_cost_usd, 0.0), 2) AS shipping_cost_usd,
+    ROUND(COALESCE(c.fulfillment_cost_per_unit, 0.0), 2) AS fulfillment_cost_per_unit,
+    ROUND(
+        GREATEST(COALESCE(s.units_sold, 0) - COALESCE(r.units_refunded, 0), 0)
+        * COALESCE(c.fulfillment_cost_per_unit, 0.0),
+        2
+    ) AS fulfillment_cost_usd,
     ROUND(
         (COALESCE(s.gross_sales_usd, 0.0) - COALESCE(r.refund_amount_usd, 0.0))
         - (GREATEST(COALESCE(s.units_sold, 0) - COALESCE(r.units_refunded, 0), 0) * COALESCE(c.unit_cost_usd, 0.0))
-        - (COALESCE(s.units_sold, 0) * COALESCE(c.shipping_cost_usd, 0.0)),
+        - (COALESCE(s.units_sold, 0) * COALESCE(c.shipping_cost_usd, 0.0))
+        - (GREATEST(COALESCE(s.units_sold, 0) - COALESCE(r.units_refunded, 0), 0) * COALESCE(c.fulfillment_cost_per_unit, 0.0)),
         2
     ) AS gross_profit_usd,
     COALESCE(cat.current_inventory, 0) AS current_inventory,
@@ -198,13 +226,18 @@ ORDER BY net_sales_usd DESC, units_sold DESC, a.sku ASC;
 
 VIEW_CHANNEL_COHORT_SQL = """
 CREATE OR REPLACE VIEW v_channel_cohort AS
-WITH valid_orders AS (
+WITH fx AS (
+    SELECT COALESCE(MAX(shop_currency_to_usd_rate), 1.0) AS fx_rate
+    FROM warehouse_settings
+),
+valid_orders AS (
     SELECT
         order_id,
         customer_id,
         created_at,
-        COALESCE(gross_sales_usd, 0.0) AS gross_sales_usd,
-        COALESCE(gross_sales_usd, 0.0) - COALESCE(total_refunded_usd, 0.0) AS net_revenue_usd,
+        COALESCE(gross_sales_usd, 0.0) * (SELECT fx_rate FROM fx) AS gross_sales_usd,
+        (COALESCE(gross_sales_usd, 0.0) - COALESCE(total_refunded_usd, 0.0))
+            * (SELECT fx_rate FROM fx) AS net_revenue_usd,
         LOWER(
             COALESCE(
                 NULLIF(TRIM(first_utm_source), ''),
@@ -277,9 +310,83 @@ GROUP BY s.channel, rc.identified_customers, rc.repeat_customers
 ORDER BY order_count DESC, net_revenue_usd DESC;
 """
 
+VIEW_WEEKLY_COHORT_SQL = """
+CREATE OR REPLACE VIEW v_weekly_cohort AS
+WITH fx AS (
+    SELECT COALESCE(MAX(shop_currency_to_usd_rate), 1.0) AS fx_rate
+    FROM warehouse_settings
+),
+valid_orders AS (
+    SELECT
+        order_id,
+        customer_id,
+        created_at,
+        CAST(DATE_TRUNC('week', CAST(created_at AS TIMESTAMP)) AS DATE) AS order_week,
+        (COALESCE(gross_sales_usd, 0.0) - COALESCE(total_refunded_usd, 0.0))
+            * (SELECT fx_rate FROM fx) AS net_revenue_usd
+    FROM raw_orders
+    WHERE cancelled_at IS NULL
+      AND UPPER(COALESCE(financial_status, '')) <> 'VOIDED'
+      AND customer_id IS NOT NULL
+),
+first_week AS (
+    SELECT
+        customer_id,
+        MIN(order_week) AS cohort_week
+    FROM valid_orders
+    GROUP BY customer_id
+),
+sequenced AS (
+    SELECT
+        v.order_id,
+        v.customer_id,
+        v.created_at,
+        v.order_week,
+        v.net_revenue_usd,
+        f.cohort_week,
+        ROW_NUMBER() OVER (
+            PARTITION BY v.customer_id
+            ORDER BY v.created_at ASC, v.order_id ASC
+        ) AS customer_order_seq
+    FROM valid_orders v
+    INNER JOIN first_week f ON v.customer_id = f.customer_id
+),
+cohort_size AS (
+    SELECT cohort_week, COUNT(*) AS cohort_customers
+    FROM first_week
+    GROUP BY cohort_week
+),
+activity AS (
+    SELECT
+        cohort_week,
+        order_week,
+        DATE_DIFF('week', cohort_week, order_week) AS week_index,
+        COUNT(DISTINCT customer_id) AS active_customers,
+        COUNT(*) AS order_count,
+        SUM(CASE WHEN customer_order_seq > 1 THEN 1 ELSE 0 END) AS repeat_orders,
+        SUM(net_revenue_usd) AS net_revenue_usd
+    FROM sequenced
+    GROUP BY cohort_week, order_week
+)
+SELECT
+    a.cohort_week,
+    a.order_week,
+    a.week_index,
+    c.cohort_customers,
+    a.active_customers,
+    ROUND(a.active_customers * 100.0 / NULLIF(c.cohort_customers, 0), 2) AS retention_pct,
+    a.order_count,
+    a.repeat_orders,
+    ROUND(a.net_revenue_usd, 2) AS net_revenue_usd
+FROM activity a
+INNER JOIN cohort_size c ON a.cohort_week = c.cohort_week
+ORDER BY a.cohort_week DESC, a.week_index ASC;
+"""
+
 
 def create_analytics_views(conn: duckdb.DuckDBPyConnection) -> None:
     """在 DuckDB 中创建或刷新所有内置分析视图。"""
     conn.execute(VIEW_DAILY_PNL_SQL)
     conn.execute(VIEW_SKU_PERFORMANCE_SQL)
     conn.execute(VIEW_CHANNEL_COHORT_SQL)
+    conn.execute(VIEW_WEEKLY_COHORT_SQL)

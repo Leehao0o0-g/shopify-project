@@ -26,6 +26,7 @@ REPORT_VIEWS: dict[str, tuple[str, str]] = {
     "pnl": ("v_daily_pnl", "每日损益与真实净利润（v_daily_pnl）"),
     "sku": ("v_sku_performance", "SKU 销量、毛利与库存表现（v_sku_performance）"),
     "channel": ("v_channel_cohort", "渠道归因与新老客复购（v_channel_cohort）"),
+    "weekly": ("v_weekly_cohort", "周度复购留存（v_weekly_cohort）"),
 }
 
 
@@ -207,7 +208,7 @@ def import_csv(
 def report(
     view: str = typer.Argument(
         "all",
-        help="要输出的报表视图：all | pnl | sku | channel。",
+        help="要输出的报表视图：all | pnl | sku | channel | weekly。",
     ),
     limit: int = typer.Option(30, "--limit", min=1, help="每张报表最多展示行数。"),
     export: Path | None = typer.Option(
@@ -219,11 +220,11 @@ def report(
     """查询内置分析视图，在终端渲染经营报表并可选导出 CSV。"""
     key = view.strip().lower()
     if key == "all":
-        targets = ["pnl", "sku", "channel"]
+        targets = ["pnl", "sku", "channel", "weekly"]
     elif key in REPORT_VIEWS:
         targets = [key]
     else:
-        console.print(f"[bold red]未知报表类型：[/bold red]{view}（支持 all / pnl / sku / channel）")
+        console.print(f"[bold red]未知报表类型：[/bold red]{view}（支持 all / pnl / sku / channel / weekly）")
         raise typer.Exit(code=1)
 
     settings = Settings()
