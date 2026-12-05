@@ -210,6 +210,7 @@ SELECT
         - (GREATEST(COALESCE(s.units_sold, 0) - COALESCE(r.units_refunded, 0), 0) * COALESCE(c.fulfillment_cost_per_unit, 0.0)),
         2
     ) AS gross_profit_usd,
+    ROUND(COALESCE(cat.current_price_usd, 0.0), 2) AS current_price_usd,
     COALESCE(cat.current_inventory, 0) AS current_inventory,
     CASE
         WHEN a.sku = '(NO-SKU)' THEN 'NO_SKU'

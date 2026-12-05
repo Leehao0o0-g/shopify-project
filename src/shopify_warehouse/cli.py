@@ -66,6 +66,29 @@ def _print_missing_cost_warning(missing_skus: list[str]) -> None:
     )
 
 
+def _warn_if_foreign_currency_uses_identity_rate(loader: WarehouseLoader) -> None:
+    """原币不是 USD 且汇率仍为默认 1.0 时提示，不中断命令。"""
+    if loader.settings.shop_currency_to_usd_rate != 1.0:
+        return
+    rows = loader.conn.execute(
+        """
+        SELECT DISTINCT UPPER(TRIM(currency_code)) AS currency_code
+        FROM raw_orders
+        WHERE currency_code IS NOT NULL
+          AND TRIM(currency_code) <> ''
+        """
+    ).fetchall()
+    foreign = sorted({str(row[0]) for row in rows if row[0] and str(row[0]) != "USD"})
+    if not foreign:
+        return
+    console.print(
+        "[bold yellow]汇率防呆：[/bold yellow]检测到订单原币为 "
+        f"{', '.join(foreign)}，但 SHOP_CURRENCY_TO_USD_RATE 仍是默认 1.0。"
+        "营收会按 1:1 当成美元，再与美元成本、广告费和固定手续费相减。"
+        "请把店铺币兑美元汇率改成大于 0 的实际值后重新执行。"
+    )
+
+
 @app.command()
 def sync(
     full_refresh: bool = typer.Option(
@@ -176,6 +199,8 @@ def sync(
             )
             _print_missing_cost_warning(csv_summary.missing_cost_skus)
 
+        _warn_if_foreign_currency_uses_identity_rate(loader)
+
 
 @app.command("import-csv")
 def import_csv(
@@ -187,6 +212,7 @@ def import_csv(
     settings = Settings()
     with WarehouseLoader(settings) as loader:
         summary = loader.import_csv_files(imports_dir)
+        _warn_if_foreign_currency_uses_identity_rate(loader)
 
     rows = [
         (
@@ -243,6 +269,7 @@ def report(
                 console.print(f"[green]已导出 CSV：[/green]{out_file}")
 
         _print_missing_cost_warning(loader.get_missing_cost_skus())
+        _warn_if_foreign_currency_uses_identity_rate(loader)
 
 
 @app.command()

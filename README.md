@@ -83,19 +83,21 @@ uv run python -m shopify_warehouse sql "SELECT * FROM v_daily_pnl LIMIT 14"
 
 ### 币种口径（汇率 ≠ 1 时禁止跨币种加减）
 
-抽取层写入的 `raw_orders` / `raw_order_line_items` / `raw_refunds` / `raw_refund_line_items` 金额来自 Shopify `shopMoney`（**店铺原币**），列名沿用历史 `*_usd`。`raw_variants.price_usd` 与 `raw_customers.amount_spent_usd` 同样是店铺原币。
+抽取层写入的 `raw_orders` / `raw_order_line_items` / `raw_refunds` / `raw_refund_line_items` 金额来自 Shopify `shopMoney`（**店铺原币**），列名沿用历史 `*_usd`。`raw_variants.price_usd` 同样是店铺原币，只在 `v_sku_performance.current_price_usd` 中乘汇率后对外输出。`raw_customers.amount_spent_usd` 也是店铺原币，**当前没有任何分析视图读取或折算它**，查询该表时仍是原币，不要把它直接和已折 USD 的损益相加。
 
-分析视图输出的金额列一律是 **USD**：
+分析视图里实际参与加减的金额：
 
 | 来源 | 汇率处理 |
 | :--- | :--- |
-| 订单营收、退款、行项目销售额、变体标价、客户累计消费 | 店铺原币 × `SHOP_CURRENCY_TO_USD_RATE` |
+| 订单营收、退款、行项目销售额 | 店铺原币 × `SHOP_CURRENCY_TO_USD_RATE` |
+| `v_sku_performance.current_price_usd` | 变体标价 × 汇率，已在外层 SELECT 输出 |
+| `raw_customers.amount_spent_usd` | **不乘汇率**，保留店铺原币 |
 | `ext_sku_costs` 的采购 / 头程 / 尾程 | 已是 USD，不乘 |
 | `ext_ad_spend.spend_usd` | 已是 USD，不乘 |
 | `PAYMENT_FEE_RATE` | 比例，乘在已折 USD 的营收上 |
 | `PAYMENT_FIXED_FEE_USD` | 已是 USD，按订单笔数相加，不乘 |
 
-`SHOP_CURRENCY_TO_USD_RATE=1.0`（默认）时折算为恒等，美元店结果与未启用汇率时一致。修改汇率后，下一次 `sync` / `import-csv` / `report` 会把新汇率写入 `warehouse_settings`，DBeaver 里的视图随即按新汇率出数。汇率配成 `0` 或负数会在启动时直接校验失败。
+`SHOP_CURRENCY_TO_USD_RATE=1.0`（默认）时，店铺原币折算为恒等，美元店结果与未启用汇率时一致。若库内订单 `currency_code` 不是 `USD`（例如 `JPY`、`EUR`）而汇率仍是 `1.0`，`sync`、`import-csv` 和 `report` 会打出黄色防呆提示，**不中断**。修改汇率后，下一次上述命令会把新汇率写入 `warehouse_settings`。汇率配成 `0`、负数、`inf` 或 `NaN` 会在启动时直接校验失败。
 
 ---
 
@@ -104,7 +106,7 @@ uv run python -m shopify_warehouse sql "SELECT * FROM v_daily_pnl LIMIT 14"
 - **原始与状态表**：`sync_state`、`warehouse_settings`、`raw_orders`、`raw_order_line_items`、`raw_refunds`、`raw_refund_line_items`、`raw_products`、`raw_variants`、`raw_customers`、`ext_sku_costs`、`ext_ad_spend`
 - **分析视图**：
   1. `v_daily_pnl`：按日汇总成交单量、总营收、退款额、净营收、客单价（AOV）、SKU 采购成本、头程运费、**尾程 `fulfillment_cost_usd`**、预估支付通道费、广告花费、**真实净利润与净利率（%）**，以及当日缺失成本 SKU 计数。营收与退款已折 USD；成本、广告、固定手续费按 USD 直接相减。
-  2. `v_sku_performance`：按 SKU 汇总销量、退货件数、销售额（USD）、退款额（USD）、退款率、单位采购、头程、**单件尾程与尾程合计**、毛利额、当前库存（标价已折 USD）与 `cost_status`（`OK` / `MISSING_COST` 告警）。尾程与采购成本共用净件数。
+  2. `v_sku_performance`：按 SKU 汇总销量、退货件数、销售额（USD）、退款额（USD）、退款率、单位采购、头程、**单件尾程与尾程合计**、毛利额、**`current_price_usd`（变体标价已折 USD）**、当前库存与 `cost_status`（`OK` / `MISSING_COST` 告警）。尾程与采购成本共用净件数。
   3. `v_channel_cohort`：按 UTM / 来源网址归因（`tiktok` / `meta` / `instagram` / `google` / `direct` 等）统计成交单量、识别客户数、新客单占比、复购单占比、复购客户占比、净营收（USD）与客单价。
   4. `v_weekly_cohort`：按客户首单所在周为 cohort，统计之后各周的活跃客户数、留存率、订单数、复购单数与净营收（USD）。取消单与 `VOIDED` 不进入 cohort。`report weekly` 可查看。
 

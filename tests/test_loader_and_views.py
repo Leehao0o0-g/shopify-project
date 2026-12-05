@@ -359,6 +359,7 @@ def test_daily_pnl_sku_and_channel_cohort_accuracy_with_csv(tmp_path: Path) -> N
         skus = {dict(zip(s_cols, r, strict=True))["sku"]: dict(zip(s_cols, r, strict=True)) for r in s_rows}
         assert skus["SKU-A"]["units_sold"] == 2
         assert skus["SKU-A"]["gross_profit_usd"] == 50.00  # 100 - 2*20 - 2*5
+        assert skus["SKU-A"]["current_price_usd"] == 50.00
         assert skus["SKU-A"]["cost_status"] == "OK"
         assert skus["SKU-B"]["refund_rate_pct"] == 20.00  # 10 / 50 * 100
         assert skus["SKU-B"]["gross_profit_usd"] == 21.00  # (50 - 10) - 15 - 4
@@ -381,11 +382,15 @@ def test_daily_pnl_sku_and_channel_cohort_accuracy_with_csv(tmp_path: Path) -> N
 
 
 def test_shop_currency_rate_rejects_zero_and_negative() -> None:
-    """汇率必须严格大于 0，避免配成 0 把营收乘没或触发除零。"""
+    """汇率必须严格大于 0，且拒绝 inf / NaN，避免配成 0 把营收乘没。"""
     with pytest.raises(ValidationError):
         Settings(_env_file=None, shop_currency_to_usd_rate=0)
     with pytest.raises(ValidationError):
         Settings(_env_file=None, shop_currency_to_usd_rate=-0.01)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, shop_currency_to_usd_rate=float("inf"))
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, shop_currency_to_usd_rate=float("nan"))
 
 
 def test_legacy_csv_without_fulfillment_column_defaults_to_zero(tmp_path: Path) -> None:
@@ -566,6 +571,7 @@ def test_fx_converts_shop_money_but_not_usd_costs(tmp_path: Path) -> None:
         skus = {dict(zip(s_cols, r, strict=True))["sku"]: dict(zip(s_cols, r, strict=True)) for r in s_rows}
         assert skus["SKU-A"]["gross_sales_usd"] == 200.00
         assert skus["SKU-A"]["unit_cost_usd"] == 20.00
+        assert skus["SKU-A"]["current_price_usd"] == 100.00
         assert skus["SKU-B"]["refund_amount_usd"] == 20.00
         assert skus["SKU-B"]["refund_rate_pct"] == 20.00
 

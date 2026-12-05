@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     shop_currency_to_usd_rate: float = Field(
         default=1.0,
         gt=0.0,
+        allow_inf_nan=False,
         description=(
             "店铺记账币（Shopify shopMoney）兑美元汇率，必须大于 0。"
             "订单/退款/行项目原币 × 该汇率 = USD；成本 CSV、广告花费与固定手续费本身已是 USD，不再乘汇率。"
